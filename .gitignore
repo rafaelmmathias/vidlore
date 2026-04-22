@@ -1,0 +1,40 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# builds
+dist/
+build/
+*.tsbuildinfo
+
+# env
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# turbo
+.turbo/
+
+# logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# runtime storage (backend)
+apps/api/storage/videos/processed/
+apps/api/storage/videos/*.mp4
+apps/api/storage/videos/*.mkv
+apps/api/storage/videos/*.mov
+apps/api/storage/videos/*.avi
+apps/api/storage/videos/*.webm
+apps/api/storage/data/
+
+# coverage
+coverage/
