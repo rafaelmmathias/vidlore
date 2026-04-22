@@ -1,7 +1,14 @@
-import { mkdirSync, writeFileSync, renameSync, existsSync, rmSync, copyFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { PipelineStage, StructuredSummary, VideoFull } from '@vidlore/shared';
+import type { PipelineStage, VideoFull, VideoStatus } from '@vidlore/shared';
 import { env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { hashFile } from '../lib/hash.js';
@@ -9,14 +16,22 @@ import {
   createVideo,
   findVideoByHash,
   findVideoById,
+  getStageCompletionFlags,
+  getTranscriptData,
   getVideoFull,
   updateVideo,
 } from '../db/videoRepo.js';
 import { jobQueue } from '../queue/jobQueue.js';
+import { extractAudio } from './audio.js';
+import { transcribeAudio } from './transcribe.js';
+import { translateText } from './translate.js';
+import { chunkSegments, projectChunks, type SegmentChunk } from './chunk.js';
+import { embedAndPersistChunks } from './embed.js';
+import { summarizeTranscript } from './summarize.js';
 
 /**
- * Representa cada etapa do pipeline com o peso relativo dela
- * no progresso total (soma = 100).
+ * Cada etapa com seu peso no progresso total (soma = 100).
+ * Valores afinados pra matchar o custo real (transcribe >> tudo).
  */
 const STAGES: ReadonlyArray<{ stage: PipelineStage; weight: number }> = [
   { stage: 'audio', weight: 5 },
@@ -27,22 +42,32 @@ const STAGES: ReadonlyArray<{ stage: PipelineStage; weight: number }> = [
   { stage: 'summarize', weight: 15 },
 ];
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
 function processedDirOf(id: string): string {
   return join(env.VIDEOS_DIR, 'processed', id);
 }
 
-/**
- * Enfileira um vídeo pra processamento. Comportamentos:
- *  - Se já existir registro pro mesmo hash → retorna o existente (sem reprocessar).
- *  - Caso contrário cria registro `queued` e dispara o job em background.
- */
+function stageProgressBase(stage: PipelineStage): number {
+  let acc = 0;
+  for (const s of STAGES) {
+    if (s.stage === stage) return acc;
+    acc += s.weight;
+  }
+  return acc;
+}
+
+function stageProgressEnd(stage: PipelineStage): number {
+  const base = stageProgressBase(stage);
+  const weight = STAGES.find((s) => s.stage === stage)?.weight ?? 0;
+  return Math.min(100, base + weight);
+}
+
+// ─────────────────────────────────────────────────────────────
+// API pública
+// ─────────────────────────────────────────────────────────────
+
 export async function enqueueProcessing(fileName: string): Promise<{
   id: string;
-  status: 'queued' | 'done' | 'processing' | 'failed';
+  status: VideoStatus;
 }> {
   const sourcePath = join(env.VIDEOS_DIR, fileName);
   if (!existsSync(sourcePath)) {
@@ -51,9 +76,13 @@ export async function enqueueProcessing(fileName: string): Promise<{
 
   const hash = await hashFile(sourcePath);
 
-  // Dedup por conteúdo.
   const existing = findVideoByHash(hash);
   if (existing) {
+    if (existing.status === 'failed') {
+      // Retry automático: reaproveita o tmpDir + o que já estiver no DB.
+      logger.info({ id: existing.id, hash }, 'video was failed — auto-retrying');
+      return retryVideo(existing.id, sourcePath);
+    }
     logger.info({ id: existing.id, hash }, 'video already indexed, skipping');
     return { id: existing.id, status: existing.status };
   }
@@ -62,19 +91,42 @@ export async function enqueueProcessing(fileName: string): Promise<{
   const processedDir = processedDirOf(id);
   createVideo({ id, file_name: fileName, file_hash: hash, path: processedDir });
 
-  // Dispara em background — não bloqueia a resposta HTTP.
   void jobQueue.add(() => runPipeline(id, sourcePath));
 
   return { id, status: 'queued' };
 }
 
 /**
- * Executa o pipeline stub pra um vídeo.
- *
- * Fase 1 (stub): move o arquivo pra processed/<id>/, simula cada stage
- * com delay e grava um video.json com dados fake no formato final.
- * Fase 2: substituir este corpo por chamadas reais aos services.
+ * Re-enfileira um vídeo existente. O pipeline é idempotente: cada stage pula
+ * seu trabalho se a saída já está em disco/DB. Exige que o arquivo fonte
+ * exista em VIDEOS_DIR (se sumiu, o retry falha cedo).
  */
+export async function retryVideo(
+  id: string,
+  sourcePathHint?: string,
+): Promise<{ id: string; status: VideoStatus }> {
+  const video = findVideoById(id);
+  if (!video) throw new Error(`video not found: ${id}`);
+  if (video.status === 'processing' || video.status === 'queued') {
+    return { id, status: video.status };
+  }
+
+  const sourcePath = sourcePathHint ?? join(env.VIDEOS_DIR, video.file_name);
+  if (!existsSync(sourcePath)) {
+    throw new Error(
+      `source file missing: ${video.file_name} (esperado em ${env.VIDEOS_DIR})`,
+    );
+  }
+
+  updateVideo(id, { status: 'queued', error: null });
+  void jobQueue.add(() => runPipeline(id, sourcePath));
+  return { id, status: 'queued' };
+}
+
+// ─────────────────────────────────────────────────────────────
+// Execução do pipeline
+// ─────────────────────────────────────────────────────────────
+
 async function runPipeline(id: string, sourcePath: string): Promise<void> {
   const video = findVideoById(id);
   if (!video) return;
@@ -85,44 +137,126 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
   try {
     updateVideo(id, { status: 'processing', progress: 0, error: null });
 
-    // Cria pasta temporária e move/copia o vídeo pra dentro.
-    mkdirSync(tmpDir, { recursive: true });
-    const destVideoPath = join(tmpDir, video.file_name);
-    // Em Fase 1 copiamos (mais seguro durante dev). Em Fase 2 avaliar rename.
-    copyFileSync(sourcePath, destVideoPath);
-
-    let accumulated = 0;
-    for (const { stage, weight } of STAGES) {
-      updateVideo(id, { stage, progress: accumulated });
-      logger.info({ id, stage }, 'stage started (stub)');
-      await sleep(800);
-      accumulated += weight;
-      updateVideo(id, { progress: Math.min(accumulated, 100) });
+    // Snapshot do que já ficou pronto em execuções anteriores. Cada stage
+    // decide se pula com base nestes flags. audio + transcribe continuam
+    // sempre rodando pois já são idempotentes via cache em disco (e a gente
+    // precisa dos `segments` do whisper pro chunk de qualquer jeito).
+    const done = getStageCompletionFlags(id);
+    if (done) {
+      logger.info({ id, done }, 'resume snapshot');
     }
 
-    // Gera conteúdo fake no formato final pra UI poder exercitar tudo.
-    const structuredSummary: StructuredSummary = {
-      topics: ['Tópico de exemplo A', 'Tópico de exemplo B'],
-      key_insights: ['Insight fake 1', 'Insight fake 2'],
-      decisions: [],
-      action_items: ['Ação exemplo'],
-    };
+    // Garante workDir existente (idempotente: pode ser retomada).
+    mkdirSync(tmpDir, { recursive: true });
+    const videoInWorkdir = join(tmpDir, video.file_name);
+    if (!existsSync(videoInWorkdir)) {
+      copyFileSync(sourcePath, videoInWorkdir);
+    }
 
+    // 1 — AUDIO (extractAudio faz cache em disco; reexec é no-op)
+    setStage(id, 'audio');
+    const { audioPath, durationS } = await extractAudio(videoInWorkdir, tmpDir);
+    updateVideo(id, { duration_s: durationS || null, progress: stageProgressEnd('audio') });
+
+    // 2 — TRANSCRIBE (transcribe.ts faz cache em disco; reexec é no-op)
+    setStage(id, 'transcribe');
+    // Whisper não streama progresso; simulamos um heartbeat linear com ETA
+    // baseado no tempo de áudio. Dá sinal de vida na UI durante stages longas.
+    const heartbeat = startHeartbeat(id, 'transcribe', durationS);
+    let transcription;
+    try {
+      transcription = await transcribeAudio(audioPath, tmpDir);
+    } finally {
+      heartbeat.stop();
+    }
     updateVideo(id, {
-      duration_s: 0,
-      original_lang: 'pt',
-      transcript_orig: `[STUB] Transcrição original de ${video.file_name}`,
-      transcript_pt: `[STUB] Transcrição em português de ${video.file_name}`,
-      transcript_en: `[STUB] English transcript of ${video.file_name}`,
-      summary: '[STUB] Resumo curto do vídeo (5–10 frases na Fase 2).',
-      structured_summary: structuredSummary,
+      transcript_orig: transcription.text,
+      original_lang: transcription.language,
+      duration_s: transcription.duration_s || durationS || null,
+      progress: stageProgressEnd('transcribe'),
+    });
+
+    // 3 — TRANSLATE (pula se ambas línguas já estão no DB)
+    setStage(id, 'translate');
+    let transcriptPt: string;
+    let transcriptEn: string;
+    if (done?.hasTranslatePt && done?.hasTranslateEn) {
+      const cached = getTranscriptData(id);
+      transcriptPt = cached?.transcript_pt ?? '';
+      transcriptEn = cached?.transcript_en ?? '';
+      logger.info({ id }, 'translate: skipped (cached in DB)');
+    } else {
+      [transcriptPt, transcriptEn] = await Promise.all([
+        translateText(transcription.text, 'pt-BR', transcription.language),
+        translateText(transcription.text, 'en-US', transcription.language),
+      ]);
+      updateVideo(id, {
+        transcript_pt: transcriptPt,
+        transcript_en: transcriptEn,
+      });
+    }
+    updateVideo(id, { progress: stageProgressEnd('translate') });
+
+    // 4 — CHUNK (só projeta se vamos de fato re-embed; senão é trabalho à toa)
+    const skipEmbed = !!(done?.hasChunksPt && done?.hasChunksEn);
+    setStage(id, 'chunk');
+    let ptChunks: SegmentChunk[] = [];
+    let enChunks: SegmentChunk[] = [];
+    if (!skipEmbed) {
+      const originalChunks = chunkSegments(transcription.segments);
+      ptChunks = isSameLang(transcription.language, 'pt')
+        ? originalChunks
+        : projectChunks(transcriptPt, originalChunks);
+      enChunks = isSameLang(transcription.language, 'en')
+        ? originalChunks
+        : projectChunks(transcriptEn, originalChunks);
+    } else {
+      logger.info({ id }, 'chunk: skipped (chunks já persistidos pras duas línguas)');
+    }
+    updateVideo(id, { progress: stageProgressEnd('chunk') });
+
+    // 5 — EMBED (pt + en como dois índices separados; pula se ambos já embedados)
+    setStage(id, 'embed');
+    if (!skipEmbed) {
+      await embedAndPersistChunks(id, 'pt', ptChunks);
+      await embedAndPersistChunks(id, 'en', enChunks);
+    } else {
+      logger.info({ id }, 'embed: skipped');
+    }
+    updateVideo(id, { progress: stageProgressEnd('embed') });
+
+    // 6 — SUMMARIZE (pula se texto + estruturado já estão nas duas línguas)
+    setStage(id, 'summarize');
+    const summariesDone = !!(
+      done?.hasSummaryPt &&
+      done?.hasSummaryEn &&
+      done?.hasStructuredPt &&
+      done?.hasStructuredEn
+    );
+    if (!summariesDone) {
+      const [ptSum, enSum] = await Promise.all([
+        summarizeTranscript(transcriptPt, 'pt-BR'),
+        summarizeTranscript(transcriptEn, 'en-US'),
+      ]);
+      updateVideo(id, {
+        summary_pt: ptSum.summary,
+        summary_en: enSum.summary,
+        structured_summary_pt: ptSum.structured,
+        structured_summary_en: enSum.structured,
+      });
+    } else {
+      logger.info({ id }, 'summarize: skipped (resumos já persistidos)');
+    }
+    updateVideo(id, { progress: stageProgressEnd('summarize') });
+
+    // Finalização.
+    updateVideo(id, {
       processed_at: Date.now(),
       stage: null,
       progress: 100,
       status: 'done',
     });
 
-    // Grava video.json final em disco (formato completo).
     const full = getVideoFull(id);
     if (full) writeVideoJson(tmpDir, full);
 
@@ -131,14 +265,59 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     mkdirSync(dirname(finalDir), { recursive: true });
     renameSync(tmpDir, finalDir);
 
-    logger.info({ id }, 'pipeline completed (stub)');
+    logger.info({ id }, 'pipeline completed');
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logger.error({ id, err }, 'pipeline failed');
     updateVideo(id, { status: 'failed', error: message, stage: null });
-    // Limpa tmp se ficou pra trás.
-    if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+    // Deixa o tmpDir pra retry manual. Remover é reversível via Delete UI.
   }
+}
+
+function setStage(id: string, stage: PipelineStage): void {
+  updateVideo(id, { stage, progress: stageProgressBase(stage) });
+  logger.info({ id, stage }, 'stage started');
+}
+
+/**
+ * Simula progresso durante stages longas que não streamam (ex.: transcribe).
+ * Avança linearmente do começo da stage em direção ao fim, estimando
+ * velocidade de ~1x realtime (whisper base ≈ 0.1-0.2x; large-v3 ≈ 1-2x).
+ * Para em 95% da stage pra não passar do cap — o valor final é setado pela
+ * etapa quando ela efetivamente completa.
+ */
+function startHeartbeat(
+  id: string,
+  stage: PipelineStage,
+  audioDurationS: number,
+): { stop: () => void } {
+  const base = stageProgressBase(stage);
+  const end = stageProgressEnd(stage);
+  const cap = base + Math.max(0, end - base) * 0.95;
+
+  // ETA conservador: 1x realtime (assume CPU). Mínimo 30s pra vídeos curtos.
+  const etaMs = Math.max(30_000, audioDurationS * 1000);
+  const tickMs = 2_000;
+  const started = Date.now();
+
+  const interval = setInterval(() => {
+    const elapsed = Date.now() - started;
+    const ratio = Math.min(1, elapsed / etaMs);
+    const next = Math.min(cap, base + (cap - base) * ratio);
+    // Arredonda pra inteiro; evita updates redundantes se não avançou.
+    updateVideo(id, { progress: Math.round(next) });
+  }, tickMs);
+
+  return {
+    stop: () => clearInterval(interval),
+  };
+}
+
+function isSameLang(source: string | null, target: 'pt' | 'en'): boolean {
+  if (!source) return false;
+  const s = source.toLowerCase();
+  if (target === 'pt') return s === 'pt' || s.startsWith('pt-') || s === 'portuguese';
+  return s === 'en' || s.startsWith('en-') || s === 'english';
 }
 
 function writeVideoJson(dir: string, full: VideoFull): void {

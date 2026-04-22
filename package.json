@@ -10,6 +10,12 @@
   },
   "scripts": {
     "dev": "turbo run dev",
+    "dev:mac": "node scripts/dev.mjs",
+    "dev:win": "node scripts/dev.mjs --gpu",
+    "stack:up": "docker compose up -d",
+    "stack:up:gpu": "docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d",
+    "stack:down": "docker compose -f docker-compose.yml -f docker-compose.gpu.yml down",
+    "stack:logs": "docker compose logs -f",
     "build": "turbo run build",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",

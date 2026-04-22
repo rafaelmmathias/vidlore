@@ -8,7 +8,7 @@ import {
 } from '@vidlore/shared';
 import { listVideos, findVideoById, getVideoFull, deleteVideo } from '../db/videoRepo.js';
 import { listPendingVideos } from '../services/pendingVideos.js';
-import { enqueueProcessing } from '../services/pipeline.js';
+import { enqueueProcessing, retryVideo } from '../services/pipeline.js';
 import { logger } from '../lib/logger.js';
 import { env } from '../config/env.js';
 
@@ -80,6 +80,34 @@ videosRouter.post('/process', async (req, res) => {
     const message = err instanceof Error ? err.message : String(err);
     logger.warn({ err, file_name: parsed.data.file_name }, 'enqueue failed');
     res.status(400).json({ error: 'enqueue_failed', message });
+  }
+});
+
+/**
+ * POST /api/videos/:id/retry — re-enfileira um vídeo com status=failed.
+ * O pipeline é idempotente: stages já concluídas são puladas; só o que faltou
+ * (ou o que falhou) roda de novo. Exige que o arquivo fonte ainda exista em
+ * VIDEOS_DIR — se sumiu, retorna 400.
+ */
+videosRouter.post('/:id/retry', async (req, res) => {
+  const id = req.params.id;
+  if (!id) {
+    res.status(400).json({ error: 'missing_id' });
+    return;
+  }
+  const v = findVideoById(id);
+  if (!v) {
+    res.status(404).json({ error: 'not_found' });
+    return;
+  }
+  try {
+    const result = await retryVideo(id);
+    const body: ProcessVideoResponse = result;
+    res.status(202).json(body);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn({ err, id }, 'retry failed');
+    res.status(400).json({ error: 'retry_failed', message });
   }
 });
 

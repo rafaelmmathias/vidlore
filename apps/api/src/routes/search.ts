@@ -24,14 +24,15 @@ searchRouter.post('/', (req, res) => {
 
   const results = videos
     .map((v, idx) => {
-      const hay = `${v.file_name} ${v.summary ?? ''}`.toLowerCase();
+      const summaryText = v.summary.pt_br ?? v.summary.en_us ?? '';
+      const hay = `${v.file_name} ${summaryText}`.toLowerCase();
       const matches = hay.includes(needle);
       const score = matches ? 1 - idx * 0.05 : 0;
-      return { v, score };
+      return { v, score, summaryText };
     })
     .filter((r) => r.score > 0)
     .slice(0, top_k)
-    .map(({ v, score }) => ({
+    .map(({ v, score, summaryText }) => ({
       video_id: v.id,
       file_name: v.file_name,
       relevance_score: Number(score.toFixed(3)),
@@ -45,7 +46,7 @@ searchRouter.post('/', (req, res) => {
           score: Number(score.toFixed(3)),
         },
       ],
-      summary: v.summary ?? '',
+      summary: summaryText,
       why_matches: `[STUB] Casou com "${query}" via busca textual simples (Fase 1).`,
     }));
 

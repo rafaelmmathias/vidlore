@@ -37,11 +37,12 @@ async function request<T>(
   schema: z.ZodType<T>,
   body?: unknown,
 ): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const init: RequestInit = { method };
+  if (body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(`${BASE_URL}${path}`, init);
 
   if (!res.ok) {
     let errBody: unknown;
@@ -80,6 +81,9 @@ export const api = {
 
   processVideo: (body: ProcessVideoRequest) =>
     request('POST', '/api/videos/process', ProcessVideoResponse, body),
+
+  retryVideo: (id: string) =>
+    request('POST', `/api/videos/${id}/retry`, ProcessVideoResponse),
 
   deleteVideo: (id: string) =>
     request('DELETE', `/api/videos/${id}`, z.object({ ok: z.literal(true) })),

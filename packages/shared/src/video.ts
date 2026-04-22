@@ -30,7 +30,7 @@ export const Chunk = z.object({
 });
 export type Chunk = z.infer<typeof Chunk>;
 
-/** Sumário estruturado gerado por LLM. */
+/** Sumário estruturado (um idioma) gerado por LLM. */
 export const StructuredSummary = z.object({
   topics: z.array(z.string()),
   key_insights: z.array(z.string()),
@@ -38,6 +38,20 @@ export const StructuredSummary = z.object({
   action_items: z.array(z.string()),
 });
 export type StructuredSummary = z.infer<typeof StructuredSummary>;
+
+/** Resumo curto (5–10 frases) em pt-BR e en-US. Cada lado é null até ser gerado. */
+export const LocalizedSummary = z.object({
+  pt_br: z.string().nullable(),
+  en_us: z.string().nullable(),
+});
+export type LocalizedSummary = z.infer<typeof LocalizedSummary>;
+
+/** Resumo estruturado em pt-BR e en-US. */
+export const LocalizedStructuredSummary = z.object({
+  pt_br: StructuredSummary.nullable(),
+  en_us: StructuredSummary.nullable(),
+});
+export type LocalizedStructuredSummary = z.infer<typeof LocalizedStructuredSummary>;
 
 /** Transcrições completas em todos os idiomas suportados. */
 export const Transcripts = z.object({
@@ -58,7 +72,7 @@ export const VideoSummary = z.object({
   stage: PipelineStage.nullable(),
   progress: z.number().int().min(0).max(100),
   error: z.string().nullable(),
-  summary: z.string().nullable(),
+  summary: LocalizedSummary,
   created_at: z.number().int(),
   processed_at: z.number().int().nullable(),
 });
@@ -67,7 +81,7 @@ export type VideoSummary = z.infer<typeof VideoSummary>;
 /** Payload completo de um vídeo (detalhe). */
 export const VideoFull = VideoSummary.extend({
   transcripts: Transcripts,
-  structured_summary: StructuredSummary,
+  structured_summary: LocalizedStructuredSummary,
   chunks: z.array(Chunk),
 });
 export type VideoFull = z.infer<typeof VideoFull>;

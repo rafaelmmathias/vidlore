@@ -38,3 +38,5 @@ apps/api/storage/data/
 
 # coverage
 coverage/
+
+_tmp_*

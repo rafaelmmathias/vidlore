@@ -1,0 +1,110 @@
+# ─────────────────────────────────────────────────────────────
+# Vidlore — stack local de IA (perfil CPU por padrão)
+#
+# Sobe os dois serviços que a API usa como providers `local`:
+#   - ollama         → chat (llama3.1:8b) + embeddings (nomic-embed-text)
+#   - faster-whisper → transcrição (OpenAI-compatible /v1/audio/transcriptions)
+#
+# ─ CPU (Mac / sem GPU NVIDIA):
+#     docker compose up -d
+#
+# ─ GPU NVIDIA (Windows/Linux com driver + NVIDIA Container Toolkit):
+#     docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#   (ver docker-compose.gpu.yml pra pré-requisitos e notas sobre Blackwell.)
+#
+# Outros:
+#   docker compose logs -f ollama-init   # acompanhar pull dos modelos
+#   docker compose down                  # parar (volumes persistem)
+#   docker compose down -v               # parar e apagar modelos baixados
+# ─────────────────────────────────────────────────────────────
+
+services:
+  # ───────────────────────────────────────────────────────────
+  # Ollama — chat + embeddings via API OpenAI-compatible em /v1
+  # ───────────────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vidlore-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      # Mantém modelos carregados por 24h — evita reload a cada request.
+      OLLAMA_KEEP_ALIVE: "24h"
+      # Permite requests vindos de qualquer origem (útil em LAN/dev).
+      OLLAMA_HOST: "0.0.0.0:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ───────────────────────────────────────────────────────────
+  # ollama-init — one-shot: puxa os modelos que a API precisa.
+  # Roda uma vez, sai quando termina (restart: "no").
+  # Se quiser trocar modelo, edite os `pull` abaixo + AI_*_MODEL no .env.
+  # ───────────────────────────────────────────────────────────
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: vidlore-ollama-init
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "[init] pulling llama3.1:8b (chat)..."
+        ollama pull llama3.1:8b
+        echo "[init] pulling nomic-embed-text (embeddings, 768d)..."
+        ollama pull nomic-embed-text
+        echo "[init] done. models:"
+        ollama list
+    restart: "no"
+
+  # ───────────────────────────────────────────────────────────
+  # faster-whisper-server — OpenAI-compatible /v1/audio/transcriptions
+  # (perfil CPU. Em GPU, o override troca imagem, modelo, device e compute.)
+  # ───────────────────────────────────────────────────────────
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    container_name: vidlore-whisper
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      # Cache de modelos do huggingface — evita re-download a cada restart.
+      - whisper_cache:/root/.cache/huggingface
+    environment:
+      # Precarrega o modelo padrão usado pela API (AI_TRANSCRIBE_MODEL).
+      # - base (74M params) é o sweet spot pra CPU: ~60x mais rápido que large-v3
+      #   e ainda gera transcrição decente. 10 min de áudio → ~1-2 min de processamento.
+      # - Pra GPU/qualidade máxima, use o override docker-compose.gpu.yml
+      #   (troca pra Systran/faster-whisper-large-v3 automaticamente).
+      # - Outras opções: -tiny, -small, -medium, -large-v3.
+      WHISPER__MODEL: "Systran/faster-whisper-base"
+      # Mantém o modelo na memória por 10min após a última request.
+      WHISPER__TTL: "600"
+      # cpu | cuda | auto — sobrescrito pelo override de GPU.
+      WHISPER__INFERENCE_DEVICE: "cpu"
+      # int8 economiza RAM em CPU; em GPU o override troca pra float16.
+      WHISPER__COMPUTE_TYPE: "int8"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  ollama_data:
+    name: vidlore_ollama_data
+  whisper_cache:
+    name: vidlore_whisper_cache

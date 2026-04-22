@@ -179,8 +179,10 @@ function VideosTable({
               >
                 {v.file_name}
               </Link>
-              {v.summary && (
-                <p className="mt-1 line-clamp-1 text-xs text-slate-500">{v.summary}</p>
+              {(v.summary.pt_br || v.summary.en_us) && (
+                <p className="mt-1 line-clamp-1 text-xs text-slate-500">
+                  {v.summary.pt_br ?? v.summary.en_us}
+                </p>
               )}
             </td>
             <td className="px-5 py-3 text-slate-600">{formatDuration(v.duration_s)}</td>

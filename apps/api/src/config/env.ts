@@ -32,7 +32,10 @@ const rawEnvSchema = z.object({
   AI_EMBED_DIM: z.coerce.number().int().positive().default(768),
 
   AI_TRANSCRIBE_PROVIDER: AIProvider.default('local'),
-  AI_TRANSCRIBE_MODEL: z.string().default('Systran/faster-whisper-large-v3'),
+  AI_TRANSCRIBE_MODEL: z.string().default('Systran/faster-whisper-base'),
+  // Timeout da chamada de transcribe (segundos). Cobre áudios longos + modelos
+  // grandes em CPU. Default 1h.
+  AI_TRANSCRIBE_TIMEOUT_S: z.coerce.number().int().positive().default(3600),
 
   // Local endpoints
   LOCAL_CHAT_BASE_URL: z.string().url().default('http://localhost:11434/v1'),

@@ -1,0 +1,61 @@
+# ─────────────────────────────────────────────────────────────
+# Override de GPU (NVIDIA) para Windows/Linux com CUDA.
+#
+# Uso (Windows + Docker Desktop com WSL2 + NVIDIA Container Toolkit):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# Ou, pra deixar o comando curto, exporte COMPOSE_FILE:
+#   $env:COMPOSE_FILE = "docker-compose.yml;docker-compose.gpu.yml"   (PowerShell)
+#   export COMPOSE_FILE="docker-compose.yml:docker-compose.gpu.yml"   (bash)
+#   docker compose up -d
+#
+# Pré-requisitos no Windows:
+#   1. Driver NVIDIA >= 572.xx no host (necessário pra RTX 50-series / Blackwell).
+#   2. Docker Desktop atualizado, com WSL2 backend.
+#   3. GPU exposta pro WSL2: Settings → Resources → enable GPU (já vem ligado
+#      em versões recentes do Docker Desktop).
+#
+# Nota RTX 50-series (Blackwell, sm_120):
+#   A imagem `fedirz/faster-whisper-server:latest-cuda` atual usa CUDA 12.4.
+#   Se der "no kernel image is available for execution on the device" ao
+#   transcrever, a GPU Blackwell não é suportada pelo binário. Saídas:
+#     - Aguardar a imagem latest-cuda ser rebuildada com CUDA 12.8+.
+#     - Rodar faster-whisper nativo no host (pip install faster-whisper-server).
+# ─────────────────────────────────────────────────────────────
+
+services:
+  # ───────────────────────────────────────────────────────────
+  # Ollama — acelera chat (llama3.1:8b) e embeddings (nomic-embed-text).
+  # Ollama detecta a GPU automaticamente quando o runtime NVIDIA está exposto.
+  # ───────────────────────────────────────────────────────────
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # ollama-init usa a mesma imagem, mas só faz `pull` — não precisa de GPU.
+  # Mantemos sem override pra evitar reservar GPU num container one-shot.
+
+  # ───────────────────────────────────────────────────────────
+  # Whisper — troca pra imagem CUDA e usa float16 (~30-50x realtime em 5070 Ti).
+  # Como é GPU, volta pro large-v3 (melhor qualidade, sem custo significativo).
+  # ───────────────────────────────────────────────────────────
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cuda
+    environment:
+      WHISPER__MODEL: "Systran/faster-whisper-large-v3"
+      WHISPER__INFERENCE_DEVICE: "cuda"
+      WHISPER__COMPUTE_TYPE: "float16"
+      # Em GPU rápido dá pra manter o modelo quente sempre.
+      WHISPER__TTL: "-1"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
