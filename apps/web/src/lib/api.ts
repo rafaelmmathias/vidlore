@@ -85,6 +85,12 @@ export const api = {
   retryVideo: (id: string) =>
     request('POST', `/api/videos/${id}/retry`, ProcessVideoResponse),
 
+  cancelVideo: (id: string) =>
+    request('POST', `/api/videos/${id}/cancel`, ProcessVideoResponse),
+
+  /** URL absoluta pro arquivo de vídeo, compatível com `<video src>`. */
+  streamUrl: (id: string) => `${BASE_URL}/api/videos/${id}/stream`,
+
   deleteVideo: (id: string) =>
     request('DELETE', `/api/videos/${id}`, z.object({ ok: z.literal(true) })),
 

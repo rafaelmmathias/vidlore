@@ -28,10 +28,12 @@ export async function embedAndPersistChunks(
 
   // Limpa chunks antigos desse (video, lang) — cascade no chunk_vec precisa
   // ser manual porque virtual tables não entendem FK.
+  // Passa IDs como BigInt pro DELETE em chunk_vec (vec0 exige SQLITE_INTEGER;
+  // ver comentário abaixo no insertVec).
   const oldIds = db
     .prepare('SELECT id FROM chunks WHERE video_id = ? AND language = ?')
     .all(videoId, lang)
-    .map((r) => (r as { id: number }).id);
+    .map((r) => BigInt((r as { id: number }).id));
 
   if (oldIds.length > 0) {
     const placeholders = oldIds.map(() => '?').join(',');
@@ -40,16 +42,21 @@ export async function embedAndPersistChunks(
   }
 
   // Insere chunks e coleta os rowids.
+  // IMPORTANTE: guardamos como bigint. O sqlite-vec valida `sqlite3_value_type`
+  // estritamente como SQLITE_INTEGER no PK do vec0, e o better-sqlite3 binda
+  // JS number via `sqlite3_bind_double` (vira SQLITE_FLOAT). Só BigInt vira
+  // sqlite3_bind_int64. Em tabela normal o SQLite coage; no vec0 ele rejeita
+  // com "Only integers are allows for primary key values".
   const insertChunk = db.prepare(
     'INSERT INTO chunks (video_id, start_ms, end_ms, language, text) VALUES (?, ?, ?, ?, ?)',
   );
   const insertVec = db.prepare('INSERT INTO chunk_vec (chunk_id, embedding) VALUES (?, ?)');
 
-  const insertedIds: number[] = [];
+  const insertedIds: bigint[] = [];
   const tx = db.transaction(() => {
     for (const c of chunks) {
       const info = insertChunk.run(videoId, c.start_ms, c.end_ms, lang, c.text);
-      insertedIds.push(Number(info.lastInsertRowid));
+      insertedIds.push(BigInt(info.lastInsertRowid));
     }
   });
   tx();

@@ -96,14 +96,17 @@ export function SearchPage() {
               {r.matched_snippets.length > 0 && (
                 <ul className="mt-3 space-y-2">
                   {r.matched_snippets.map((s) => (
-                    <li
-                      key={s.chunk_id}
-                      className="rounded-md bg-slate-50 px-3 py-2 text-sm"
-                    >
-                      <span className="mr-2 font-mono text-xs text-slate-500">
-                        {s.timestamp}
-                      </span>
-                      <span className="text-slate-800">{s.text}</span>
+                    <li key={s.chunk_id}>
+                      <Link
+                        to={`/videos/${r.video_id}?t=${s.start_ms}`}
+                        className="block rounded-md bg-slate-50 px-3 py-2 text-sm transition-colors hover:bg-indigo-50"
+                        title="Abrir vídeo neste trecho"
+                      >
+                        <span className="mr-2 font-mono text-xs text-indigo-700">
+                          {s.timestamp}
+                        </span>
+                        <span className="text-slate-800">{s.text}</span>
+                      </Link>
                     </li>
                   ))}
                 </ul>

@@ -3,12 +3,23 @@ import cors from 'cors';
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { getDb, closeDb } from './db/index.js';
+import { failStuckVideos } from './db/videoRepo.js';
 import { healthRouter } from './routes/health.js';
 import { videosRouter } from './routes/videos.js';
 import { searchRouter } from './routes/search.js';
 
 // Inicializa DB e roda migrations antes de subir o server.
 getDb();
+
+// Zombie cleanup: qualquer vídeo em queued/processing herdado de um run anterior
+// não tem nenhuma task rodando — a fila é in-memory. Marca como failed com
+// mensagem clara pra o user conseguir dar retry (pipeline é idempotente).
+const stuck = failStuckVideos(
+  'API reiniciou durante o processamento. Clique em "Tentar de novo" pra retomar de onde parou.',
+);
+if (stuck > 0) {
+  logger.warn({ count: stuck }, 'marked stuck videos as failed on boot');
+}
 
 const app = express();
 

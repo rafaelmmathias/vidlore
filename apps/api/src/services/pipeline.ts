@@ -46,6 +46,40 @@ function processedDirOf(id: string): string {
   return join(env.VIDEOS_DIR, 'processed', id);
 }
 
+// ─────────────────────────────────────────────────────────────
+// Cancelamento
+//
+// Estado em memória, não persistido. Se a API reiniciar, o "zombie cleanup"
+// no boot (failStuckVideos) já cuida de marcar como failed — não precisa
+// sobreviver a restarts. Usamos Error nomeado pra o catch central
+// distinguir cancel do user de qualquer outra falha.
+// ─────────────────────────────────────────────────────────────
+
+const pendingCancellations = new Set<string>();
+
+class PipelineCancelledError extends Error {
+  constructor() {
+    super('Processamento cancelado pelo usuário.');
+    this.name = 'PipelineCancelledError';
+  }
+}
+
+/** Registra um pedido de cancelamento; o pipeline honra entre stages. */
+export function requestCancel(id: string): void {
+  pendingCancellations.add(id);
+}
+
+/**
+ * Checa a flag. Chamado no início de cada stage. Se true, lança
+ * PipelineCancelledError — o catch central traduz pra status=failed com
+ * mensagem dedicada e limpa o set.
+ */
+function throwIfCancelled(id: string): void {
+  if (pendingCancellations.has(id)) {
+    throw new PipelineCancelledError();
+  }
+}
+
 function stageProgressBase(stage: PipelineStage): number {
   let acc = 0;
   for (const s of STAGES) {
@@ -135,6 +169,9 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
   const tmpDir = `${finalDir}.tmp`;
 
   try {
+    // Se o user cancelou enquanto o job estava em queued, detecta aqui antes
+    // de começar qualquer trabalho pesado.
+    throwIfCancelled(id);
     updateVideo(id, { status: 'processing', progress: 0, error: null });
 
     // Snapshot do que já ficou pronto em execuções anteriores. Cada stage
@@ -154,11 +191,13 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     }
 
     // 1 — AUDIO (extractAudio faz cache em disco; reexec é no-op)
+    throwIfCancelled(id);
     setStage(id, 'audio');
     const { audioPath, durationS } = await extractAudio(videoInWorkdir, tmpDir);
     updateVideo(id, { duration_s: durationS || null, progress: stageProgressEnd('audio') });
 
     // 2 — TRANSCRIBE (transcribe.ts faz cache em disco; reexec é no-op)
+    throwIfCancelled(id);
     setStage(id, 'transcribe');
     // Whisper não streama progresso; simulamos um heartbeat linear com ETA
     // baseado no tempo de áudio. Dá sinal de vida na UI durante stages longas.
@@ -177,6 +216,7 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     });
 
     // 3 — TRANSLATE (pula se ambas línguas já estão no DB)
+    throwIfCancelled(id);
     setStage(id, 'translate');
     let transcriptPt: string;
     let transcriptEn: string;
@@ -198,6 +238,7 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     updateVideo(id, { progress: stageProgressEnd('translate') });
 
     // 4 — CHUNK (só projeta se vamos de fato re-embed; senão é trabalho à toa)
+    throwIfCancelled(id);
     const skipEmbed = !!(done?.hasChunksPt && done?.hasChunksEn);
     setStage(id, 'chunk');
     let ptChunks: SegmentChunk[] = [];
@@ -216,6 +257,7 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     updateVideo(id, { progress: stageProgressEnd('chunk') });
 
     // 5 — EMBED (pt + en como dois índices separados; pula se ambos já embedados)
+    throwIfCancelled(id);
     setStage(id, 'embed');
     if (!skipEmbed) {
       await embedAndPersistChunks(id, 'pt', ptChunks);
@@ -226,6 +268,7 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     updateVideo(id, { progress: stageProgressEnd('embed') });
 
     // 6 — SUMMARIZE (pula se texto + estruturado já estão nas duas línguas)
+    throwIfCancelled(id);
     setStage(id, 'summarize');
     const summariesDone = !!(
       done?.hasSummaryPt &&
@@ -265,12 +308,32 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
     mkdirSync(dirname(finalDir), { recursive: true });
     renameSync(tmpDir, finalDir);
 
+    // Conforme CLAUDE.md: vídeos processados vão pra ./videos/processed/.
+    // O arquivo original em VIDEOS_DIR vira redundância (já existe uma cópia
+    // dentro de processed/<id>/<file_name>). Apagar pra liberar a pasta raiz
+    // e sair naturalmente da lista de "pending".
+    try {
+      if (existsSync(sourcePath)) rmSync(sourcePath, { force: true });
+    } catch (err) {
+      // Falha aqui não invalida o processamento — só polui VIDEOS_DIR.
+      logger.warn({ err, id, sourcePath }, 'failed to remove source from VIDEOS_DIR');
+    }
+
     logger.info({ id }, 'pipeline completed');
   } catch (err) {
+    const cancelled = err instanceof PipelineCancelledError;
     const message = err instanceof Error ? err.message : String(err);
-    logger.error({ id, err }, 'pipeline failed');
+    if (cancelled) {
+      logger.info({ id }, 'pipeline cancelled by user');
+    } else {
+      logger.error({ id, err }, 'pipeline failed');
+    }
     updateVideo(id, { status: 'failed', error: message, stage: null });
     // Deixa o tmpDir pra retry manual. Remover é reversível via Delete UI.
+  } finally {
+    // Limpa a flag de cancelamento desse id — tenha terminado como cancelled,
+    // failed ou done, a partir daqui não tem mais run em curso.
+    pendingCancellations.delete(id);
   }
 }
 

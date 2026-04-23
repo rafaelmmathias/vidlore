@@ -206,6 +206,27 @@ export function deleteVideo(id: string): void {
   // chunk_vec não tem FK (virtual table) — é limpo no pipeline antes de reembed.
 }
 
+/**
+ * Marca como "failed" todo vídeo que ficou preso em `queued` ou `processing`.
+ * Usado no boot da API pra higienizar zumbis deixados por um crash/kill
+ * anterior (sem esse cleanup, o vídeo aparecia como "processando" pra sempre
+ * e nem o botão "Tentar de novo" ficava visível).
+ *
+ * Retorna quantos registros foram atualizados.
+ */
+export function failStuckVideos(errorMessage: string): number {
+  const info = getDb()
+    .prepare(
+      `UPDATE videos
+         SET status = 'failed',
+             error  = ?,
+             stage  = NULL
+       WHERE status IN ('queued', 'processing')`,
+    )
+    .run(errorMessage);
+  return info.changes;
+}
+
 // ─────────────────────────────────────────────────────────────
 // Helpers de resume — expõem o que já foi concluído pra pipeline
 // poder pular stages já persistidas.
