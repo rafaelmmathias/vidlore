@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -24,8 +25,8 @@ import {
 import { jobQueue } from '../queue/jobQueue.js';
 import { extractAudio } from './audio.js';
 import { transcribeAudio } from './transcribe.js';
-import { translateText } from './translate.js';
-import { chunkSegments, projectChunks, type SegmentChunk } from './chunk.js';
+import { translateSegments } from './translate.js';
+import { chunkSegments, applyTranslations, type SegmentChunk } from './chunk.js';
 import { embedAndPersistChunks } from './embed.js';
 import { summarizeTranscript } from './summarize.js';
 
@@ -215,42 +216,58 @@ async function runPipeline(id: string, sourcePath: string): Promise<void> {
       progress: stageProgressEnd('transcribe'),
     });
 
-    // 3 — TRANSLATE (pula se ambas línguas já estão no DB)
+    // 3 — TRANSLATE (por segmento; cache em disco segments_pt/en.json)
     throwIfCancelled(id);
     setStage(id, 'translate');
+
+    const skipEmbed = !!(done?.hasChunksPt && done?.hasChunksEn);
     let transcriptPt: string;
     let transcriptEn: string;
-    if (done?.hasTranslatePt && done?.hasTranslateEn) {
+    let ptSegTexts: string[] = [];
+    let enSegTexts: string[] = [];
+
+    const segPtPath = join(tmpDir, 'segments_pt.json');
+    const segEnPath = join(tmpDir, 'segments_en.json');
+
+    if (existsSync(segPtPath) && existsSync(segEnPath)) {
+      ptSegTexts = JSON.parse(readFileSync(segPtPath, 'utf8')) as string[];
+      enSegTexts = JSON.parse(readFileSync(segEnPath, 'utf8')) as string[];
+      transcriptPt = ptSegTexts.join(' ').trim();
+      transcriptEn = enSegTexts.join(' ').trim();
+      if (!done?.hasTranslatePt || !done?.hasTranslateEn) {
+        updateVideo(id, { transcript_pt: transcriptPt, transcript_en: transcriptEn });
+      }
+      logger.info({ id }, 'translate: loaded from disk cache');
+    } else if (skipEmbed && done?.hasTranslatePt && done?.hasTranslateEn) {
+      // Chunks já existem e só precisamos do texto completo pra summary
       const cached = getTranscriptData(id);
       transcriptPt = cached?.transcript_pt ?? '';
       transcriptEn = cached?.transcript_en ?? '';
-      logger.info({ id }, 'translate: skipped (cached in DB)');
+      logger.info({ id }, 'translate: skipped (chunks + DB cache ok)');
     } else {
-      [transcriptPt, transcriptEn] = await Promise.all([
-        translateText(transcription.text, 'pt-BR', transcription.language),
-        translateText(transcription.text, 'en-US', transcription.language),
+      [ptSegTexts, enSegTexts] = await Promise.all([
+        translateSegments(transcription.segments, 'pt-BR', transcription.language),
+        isSameLang(transcription.language, 'en')
+          ? Promise.resolve(transcription.segments.map((s) => s.text))
+          : translateSegments(transcription.segments, 'en-US', transcription.language),
       ]);
-      updateVideo(id, {
-        transcript_pt: transcriptPt,
-        transcript_en: transcriptEn,
-      });
+      writeFileSync(segPtPath, JSON.stringify(ptSegTexts), 'utf8');
+      writeFileSync(segEnPath, JSON.stringify(enSegTexts), 'utf8');
+      transcriptPt = ptSegTexts.join(' ').trim();
+      transcriptEn = enSegTexts.join(' ').trim();
+      updateVideo(id, { transcript_pt: transcriptPt, transcript_en: transcriptEn });
     }
     updateVideo(id, { progress: stageProgressEnd('translate') });
 
-    // 4 — CHUNK (só projeta se vamos de fato re-embed; senão é trabalho à toa)
+    // 4 — CHUNK (grupos de segmentos com texto de tradução por segmento)
     throwIfCancelled(id);
-    const skipEmbed = !!(done?.hasChunksPt && done?.hasChunksEn);
     setStage(id, 'chunk');
     let ptChunks: SegmentChunk[] = [];
     let enChunks: SegmentChunk[] = [];
     if (!skipEmbed) {
       const originalChunks = chunkSegments(transcription.segments);
-      ptChunks = isSameLang(transcription.language, 'pt')
-        ? originalChunks
-        : projectChunks(transcriptPt, originalChunks);
-      enChunks = isSameLang(transcription.language, 'en')
-        ? originalChunks
-        : projectChunks(transcriptEn, originalChunks);
+      ptChunks = applyTranslations(originalChunks, ptSegTexts);
+      enChunks = applyTranslations(originalChunks, enSegTexts);
     } else {
       logger.info({ id }, 'chunk: skipped (chunks já persistidos pras duas línguas)');
     }

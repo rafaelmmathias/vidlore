@@ -3,6 +3,11 @@ import { join } from 'node:path';
 import ffmpeg from 'fluent-ffmpeg';
 import { logger } from '../lib/logger.js';
 
+// ffmpeg-static usa `export =` — createRequire é mais seguro que import default em ESM
+import { createRequire } from 'node:module';
+const ffmpegPath: string | null = createRequire(import.meta.url)('ffmpeg-static') as string | null;
+if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+
 /**
  * Extrai áudio do vídeo pra WAV 16kHz mono 16-bit PCM
  * (formato canônico pra whisper + derivados).

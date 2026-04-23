@@ -2,13 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Lightbulb,
   ListTodo,
   RotateCw,
   Square,
   Tag,
+  ArrowLeft,
 } from 'lucide-react';
 import type { ChunkLanguage, StructuredSummary, VideoFull } from '@vidlore/shared';
 import { api } from '../lib/api';
@@ -16,34 +20,86 @@ import { useAsync, useInterval } from '../lib/hooks';
 import { formatDate, formatDuration, formatTimestamp } from '../lib/format';
 import { StatusBadge } from '../components/StatusBadge';
 
-const TRANSCRIPT_LANG_LABEL: Record<ChunkLanguage, string> = {
-  pt: 'Português',
-  en: 'English',
-  original: 'Original',
-};
-
 type SummaryLang = 'pt' | 'en';
 
+const LANG_LABELS: Record<ChunkLanguage, string> = { pt: 'PT', en: 'EN', original: 'Orig' };
+
+// ─── tiny shared style helpers ───────────────────────────────
+const mono = { fontFamily: 'var(--font-mono)' } as const;
+const surfaceCard = {
+  background: 'var(--color-surface)',
+  border: '1px solid var(--color-border)',
+} as const;
+
+function LangPills<T extends string>({
+  options,
+  value,
+  labels,
+  onChange,
+}: {
+  options: readonly T[];
+  value: T;
+  labels: Record<T, string>;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div className="flex gap-0.5">
+      {options.map((o) => (
+        <button
+          key={o}
+          onClick={() => onChange(o)}
+          className="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+          style={{
+            ...mono,
+            background: value === o ? 'var(--color-amber-muted)' : 'transparent',
+            color: value === o ? 'var(--color-amber)' : 'var(--color-text-muted)',
+          }}
+        >
+          {labels[o]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// ─── Main component ───────────────────────────────────────────
 export function VideoDetail() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const { data, error, loading, reload } = useAsync(() => api.getVideo(id!), [id]);
+
   const [transcriptLang, setTranscriptLang] = useState<ChunkLanguage>('pt');
   const [summaryLang, setSummaryLang] = useState<SummaryLang>('pt');
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
-  // Player + tempo atual pra highlight do chunk ativo.
   const videoRef = useRef<HTMLVideoElement>(null);
+  const chunkScrollRef = useRef<HTMLDivElement>(null);
+  const userScrolledRef = useRef(false);
+  const scrollCooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const programmaticScrollRef = useRef(false);
   const [currentTime, setCurrentTime] = useState(0);
   const seekedOnMount = useRef(false);
+
+  // Computed before early returns so all hooks below can safely reference them
+  const chunks = useMemo(() => {
+    if (!data) return [] as VideoFull['chunks'];
+    const hasOriginal = data.chunks.some((c) => c.language === 'original');
+    const lang: ChunkLanguage = transcriptLang === 'original' && !hasOriginal ? 'pt' : transcriptLang;
+    return data.chunks.filter((c) => c.language === lang);
+  }, [data, transcriptLang]);
+
+  const activeChunkIdx = useMemo(() => {
+    const ms = currentTime * 1000;
+    return chunks.findIndex((c) => c.start_ms <= ms && ms < c.end_ms);
+  }, [chunks, currentTime]);
 
   const active = data?.status === 'queued' || data?.status === 'processing';
   useInterval(() => reload(), 2000, active);
 
-  // Deep link: /videos/:id?t=START_MS (a busca aponta pra cá).
   const initialTMs = useMemo(() => {
     const t = searchParams.get('t');
     if (!t) return null;
@@ -51,411 +107,547 @@ export function VideoDetail() {
     return Number.isFinite(n) && n >= 0 ? n : null;
   }, [searchParams]);
 
-  // Liga listeners do player: timeupdate pra highlight, loadedmetadata pro seek
-  // inicial. `data?.status` no dep pra re-vincular depois que o player aparece
-  // (ele só é renderizado quando status === 'done').
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     const onTime = () => setCurrentTime(el.currentTime);
-    const onLoadedMeta = () => {
+    const onLoaded = () => {
       if (seekedOnMount.current) return;
-      if (initialTMs !== null) {
-        el.currentTime = initialTMs / 1000;
-        el.play().catch(() => {});
-      }
+      if (initialTMs !== null) { el.currentTime = initialTMs / 1000; el.play().catch(() => {}); }
       seekedOnMount.current = true;
     };
     el.addEventListener('timeupdate', onTime);
-    el.addEventListener('loadedmetadata', onLoadedMeta);
-    if (el.readyState >= 1) onLoadedMeta();
-    return () => {
-      el.removeEventListener('timeupdate', onTime);
-      el.removeEventListener('loadedmetadata', onLoadedMeta);
-    };
+    el.addEventListener('loadedmetadata', onLoaded);
+    if (el.readyState >= 1) onLoaded();
+    return () => { el.removeEventListener('timeupdate', onTime); el.removeEventListener('loadedmetadata', onLoaded); };
   }, [initialTMs, data?.status]);
 
+  // Auto-scroll: pin active chunk to top; pauses 3s when user manually scrolls
+  useEffect(() => {
+    if (activeChunkIdx < 0 || userScrolledRef.current) return;
+    const container = chunkScrollRef.current;
+    if (!container) return;
+    const item = container.querySelector(`[data-idx="${activeChunkIdx}"]`) as HTMLElement | null;
+    if (!item) return;
+    programmaticScrollRef.current = true;
+    const targetTop = item.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTo({ top: targetTop, behavior: 'smooth' });
+    const t = setTimeout(() => { programmaticScrollRef.current = false; }, 600);
+    return () => clearTimeout(t);
+  }, [activeChunkIdx]);
+
   if (!id) return null;
-  // Só mostra "Carregando…" no bootstrap (antes de ter qualquer data). Reloads
-  // de polling não entram aqui — `useAsync` mantém `data` estável e o corpo
-  // do componente continua renderizado, sem flicker.
-  if (loading && !data) return <p className="text-slate-500">Carregando...</p>;
-  if (error && !data) return <p className="text-rose-700">Erro: {error.message}</p>;
-  if (!data) return <p className="text-slate-500">Vídeo não encontrado.</p>;
+  if (loading && !data) return <p className="text-sm" style={{ color: 'var(--color-text-muted)' }}>Carregando…</p>;
+  if (error && !data) return <p className="text-sm" style={{ color: 'var(--color-rose)' }}>Erro: {error.message}</p>;
+  if (!data) return <p className="text-sm" style={{ color: 'var(--color-text-muted)' }}>Vídeo não encontrado.</p>;
 
-  const summaryText = pickSummary(data, summaryLang);
-  const structured = pickStructured(data, summaryLang);
+  const activeChunk = activeChunkIdx >= 0 ? chunks[activeChunkIdx] : null;
 
-  // Chunks do idioma ativo; fallback pra pt se 'original' não tiver chunks
-  // persistidos (o pipeline só salva pt + en no DB).
-  const hasOriginalChunks = data.chunks.some((c) => c.language === 'original');
-  const chunkLang: ChunkLanguage =
-    transcriptLang === 'original' && !hasOriginalChunks ? 'pt' : transcriptLang;
-  const chunksForLang = data.chunks.filter((c) => c.language === chunkLang);
-
-  const currentMs = currentTime * 1000;
-  const activeChunkId =
-    chunksForLang.find((c) => c.start_ms <= currentMs && currentMs < c.end_ms)?.id ?? null;
+  const canPlay = data.status === 'done';
+  const summaryText = (summaryLang === 'pt' ? data.summary.pt_br : data.summary.en_us) ?? '';
+  const structured = summaryLang === 'pt' ? data.structured_summary.pt_br : data.structured_summary.en_us;
 
   function seekTo(ms: number) {
     const el = videoRef.current;
     if (!el) return;
     el.currentTime = ms / 1000;
-    el.play().catch(() => {
-      // autoplay bloqueado depois de seek programático é OK — user só dá play manual.
-    });
+    el.play().catch(() => {});
+  }
+
+  function seekToPrev() {
+    if (activeChunkIdx > 0) seekTo(chunks[activeChunkIdx - 1]!.start_ms);
+    else if (chunks.length > 0) seekTo(0);
+  }
+
+  function seekToNext() {
+    if (activeChunkIdx >= 0 && activeChunkIdx < chunks.length - 1) {
+      seekTo(chunks[activeChunkIdx + 1]!.start_ms);
+    }
   }
 
   async function handleRetry() {
     if (!id) return;
-    setRetrying(true);
-    setRetryError(null);
-    try {
-      await api.retryVideo(id);
-      await reload();
-    } catch (err) {
-      setRetryError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRetrying(false);
-    }
+    setRetrying(true); setRetryError(null);
+    try { await api.retryVideo(id); await reload(); }
+    catch (err) { setRetryError(err instanceof Error ? err.message : String(err)); }
+    finally { setRetrying(false); }
   }
 
   async function handleCancel() {
     if (!id) return;
     if (!window.confirm('Parar o processamento deste vídeo?')) return;
-    setCancelling(true);
-    setCancelError(null);
-    try {
-      await api.cancelVideo(id);
-      // Pipeline detecta entre stages — pode levar alguns segundos pra status
-      // virar failed. O polling de 2s no useInterval pega a mudança sozinho.
-      await reload();
-    } catch (err) {
-      setCancelError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCancelling(false);
-    }
+    setCancelling(true); setCancelError(null);
+    try { await api.cancelVideo(id); await reload(); }
+    catch (err) { setCancelError(err instanceof Error ? err.message : String(err)); }
+    finally { setCancelling(false); }
   }
 
-  const canPlay = data.status === 'done';
+  const hasSummary = !!(data.summary.pt_br || data.summary.en_us || structured);
 
   return (
-    <div className="space-y-8">
-      <Link
-        to="/"
-        className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Biblioteca
-      </Link>
+    <div className="space-y-5">
+      {/* Top bar */}
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0">
+          <Link
+            to="/"
+            className="shrink-0 inline-flex items-center gap-1 text-xs transition-colors"
+            style={{ color: 'var(--color-text-muted)', ...mono }}
+            onMouseEnter={e => (e.currentTarget.style.color = 'var(--color-amber)')}
+            onMouseLeave={e => (e.currentTarget.style.color = 'var(--color-text-muted)')}
+          >
+            <ArrowLeft className="h-3 w-3" />
+            Biblioteca
+          </Link>
+          <div
+            className="hidden sm:block h-3.5 w-px shrink-0"
+            style={{ background: 'var(--color-border)' }}
+          />
+          <h1
+            className="hidden sm:block truncate text-base font-semibold"
+            style={{ fontFamily: 'var(--font-display)', color: 'var(--color-text)' }}
+            title={data.file_name}
+          >
+            {data.file_name}
+          </h1>
+        </div>
 
-      <header>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h1 className="break-all text-2xl font-semibold tracking-tight">
-              {data.file_name}
-            </h1>
-            <p className="mt-1 text-sm text-slate-600">
-              {formatDuration(data.duration_s)} · processado em{' '}
-              {formatDate(data.processed_at)}
-              {data.original_lang && (
-                <>
-                  {' · '}
-                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-mono text-slate-600">
-                    {data.original_lang}
-                  </span>
-                </>
-              )}
-            </p>
+        <div className="flex shrink-0 items-center gap-2.5">
+          {data.original_lang && (
+            <span
+              className="rounded px-1.5 py-0.5 text-[10px]"
+              style={{ ...mono, background: 'var(--color-surface-hi)', border: '1px solid var(--color-border)', color: 'var(--color-text-muted)' }}
+            >
+              {data.original_lang}
+            </span>
+          )}
+          <StatusBadge status={data.status} />
+          {active && (
+            <button
+              onClick={handleCancel}
+              disabled={cancelling}
+              className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] transition-colors disabled:opacity-50"
+              style={{ ...mono, border: '1px solid rgba(248,113,113,0.3)', background: 'var(--color-rose-muted)', color: 'var(--color-rose)' }}
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              {cancelling ? 'Parando…' : 'Parar'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile filename */}
+      <h1
+        className="sm:hidden text-lg font-semibold break-all"
+        style={{ fontFamily: 'var(--font-display)', color: 'var(--color-text)' }}
+      >
+        {data.file_name}
+      </h1>
+
+      {cancelError && (
+        <p className="rounded-md px-3 py-2 text-sm" style={{ background: 'var(--color-rose-muted)', color: 'var(--color-rose)' }}>
+          {cancelError}
+        </p>
+      )}
+
+      {/* Failed state */}
+      {data.status === 'failed' && (
+        <div
+          className="flex items-start gap-3 rounded-lg p-4"
+          style={{ background: 'var(--color-rose-muted)', border: '1px solid rgba(248,113,113,0.2)' }}
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" style={{ color: 'var(--color-rose)' }} />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold" style={{ color: 'var(--color-rose)' }}>Processamento falhou</p>
+            {data.error && <p className="mt-1 text-xs break-words" style={{ color: 'var(--color-text-muted)' }}>{data.error}</p>}
+            {retryError && <p className="mt-1 text-xs" style={{ color: 'var(--color-rose)' }}>{retryError}</p>}
           </div>
-          <div className="flex shrink-0 items-center gap-3">
-            <StatusBadge status={data.status} />
-            {active && (
-              <button
-                type="button"
-                onClick={handleCancel}
-                disabled={cancelling}
-                className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-3 py-1.5 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
-                title="Parar processamento"
+          <button
+            onClick={handleRetry}
+            disabled={retrying}
+            className="shrink-0 inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+            style={{ background: 'var(--color-rose)', color: '#fff', ...mono }}
+          >
+            <RotateCw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+            {retrying ? 'Re-enfileirando…' : 'Tentar de novo'}
+          </button>
+        </div>
+      )}
+
+      {/* ── Split panel ─────────────────────────────────────── */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[55fr_45fr] lg:items-start">
+
+        {/* LEFT — video + controls + summary (sticky on desktop) */}
+        <div className="space-y-4 lg:sticky lg:top-6">
+
+          {/* Video player */}
+          {canPlay ? (
+            <div
+              className="overflow-hidden rounded-xl"
+              style={{ background: '#000', border: '1px solid var(--color-border)' }}
+            >
+              <video
+                ref={videoRef}
+                src={api.streamUrl(id)}
+                controls
+                preload="metadata"
+                className="h-auto max-h-[50vh] w-full block"
+              />
+            </div>
+          ) : (
+            /* Processing placeholder */
+            <div
+              className="flex items-center justify-center rounded-xl"
+              style={{
+                height: '280px',
+                background: 'var(--color-surface)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div className="text-center">
+                <div
+                  className="mx-auto mb-3 h-10 w-10 rounded-full flex items-center justify-center"
+                  style={{ background: 'var(--color-amber-muted)' }}
+                >
+                  <div
+                    className="h-3 w-3 rounded-full animate-pulse"
+                    style={{ background: 'var(--color-amber)' }}
+                  />
+                </div>
+                <p className="text-xs" style={{ ...mono, color: 'var(--color-text-muted)' }}>
+                  {data.status === 'queued' ? 'aguardando…' : 'processando…'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Chunk navigator */}
+          {canPlay && chunks.length > 0 && (
+            <div
+              className="rounded-lg overflow-hidden"
+              style={surfaceCard}
+            >
+              {/* Mini timeline */}
+              <div className="flex gap-px px-4 pt-3 pb-1" aria-hidden>
+                {chunks.map((c, i) => {
+                  const isAct = i === activeChunkIdx;
+                  const isPast = i < activeChunkIdx;
+                  return (
+                    <button
+                      key={c.id}
+                      onClick={() => seekTo(c.start_ms)}
+                      title={formatTimestamp(c.start_ms)}
+                      className="h-1.5 flex-1 rounded-sm transition-all"
+                      style={{
+                        background: isAct
+                          ? 'var(--color-amber)'
+                          : isPast
+                            ? 'rgba(245,166,35,0.35)'
+                            : 'var(--color-border)',
+                        transform: isAct ? 'scaleY(1.6)' : 'scaleY(1)',
+                        boxShadow: isAct ? '0 0 6px var(--color-amber)' : 'none',
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              {/* Prev / info / next */}
+              <div className="flex items-center gap-2 px-4 py-2.5">
+                <button
+                  onClick={seekToPrev}
+                  disabled={activeChunkIdx <= 0 && currentTime < 1}
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-colors disabled:opacity-30"
+                  style={{ ...mono, color: 'var(--color-text-muted)', background: 'var(--color-surface-hi)' }}
+                  onMouseEnter={e => (e.currentTarget.style.color = 'var(--color-text)')}
+                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--color-text-muted)')}
+                >
+                  <ChevronLeft className="h-3 w-3" />
+                  Anterior
+                </button>
+
+                <div className="flex-1 text-center">
+                  {activeChunk ? (
+                    <>
+                      <p className="text-[10px]" style={{ ...mono, color: 'var(--color-amber)' }}>
+                        {formatTimestamp(activeChunk.start_ms)} → {formatTimestamp(activeChunk.end_ms)}
+                      </p>
+                      <p className="text-[10px]" style={{ ...mono, color: 'var(--color-text-dim)' }}>
+                        {activeChunkIdx + 1} / {chunks.length}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-[10px]" style={{ ...mono, color: 'var(--color-text-dim)' }}>
+                      {chunks.length} segmentos
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  onClick={seekToNext}
+                  disabled={activeChunkIdx >= chunks.length - 1}
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-colors disabled:opacity-30"
+                  style={{ ...mono, color: 'var(--color-text-muted)', background: 'var(--color-surface-hi)' }}
+                  onMouseEnter={e => (e.currentTarget.style.color = 'var(--color-text)')}
+                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--color-text-muted)')}
+                >
+                  Próximo
+                  <ChevronRight className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Meta row */}
+          <div className="flex flex-wrap items-center gap-3 px-1">
+            <span className="text-xs" style={{ ...mono, color: 'var(--color-text-muted)' }}>
+              {formatDuration(data.duration_s)}
+            </span>
+            {data.processed_at && (
+              <span className="text-xs" style={{ ...mono, color: 'var(--color-text-dim)' }}>
+                {formatDate(data.processed_at)}
+              </span>
+            )}
+          </div>
+
+          {/* Summary */}
+          {hasSummary && (
+            <div className="rounded-lg overflow-hidden" style={surfaceCard}>
+              <div
+                className="flex items-center justify-between px-4 py-3"
+                style={{ borderBottom: '1px solid var(--color-border-subtle)' }}
               >
-                <Square className="h-3.5 w-3.5 fill-current" />
-                {cancelling ? 'Parando…' : 'Parar'}
-              </button>
+                <span className="text-[10px] uppercase tracking-widest" style={{ ...mono, color: 'var(--color-text-muted)' }}>
+                  Resumo
+                </span>
+                <LangPills
+                  options={['pt', 'en'] as const}
+                  value={summaryLang}
+                  labels={{ pt: 'PT', en: 'EN' }}
+                  onChange={setSummaryLang}
+                />
+              </div>
+              <div className="px-4 py-3">
+                {summaryText ? (
+                  <p className="text-sm leading-relaxed" style={{ color: 'var(--color-text-muted)' }}>
+                    {summaryText}
+                  </p>
+                ) : (
+                  <p className="text-sm" style={{ color: 'var(--color-text-dim)' }}>—</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Structured summary */}
+          {structured && (
+            <StructuredGrid structured={structured} lang={summaryLang} />
+          )}
+        </div>
+
+        {/* RIGHT — chunk transcript panel (sticky, independent scroll) */}
+        <div
+          className="flex flex-col rounded-xl overflow-hidden lg:sticky lg:top-6"
+          style={{
+            ...surfaceCard,
+            maxHeight: 'calc(100vh - 3rem)',
+          }}
+        >
+          {/* Panel header */}
+          <div
+            className="flex shrink-0 items-center justify-between px-4 py-3"
+            style={{ borderBottom: '1px solid var(--color-border)' }}
+          >
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] uppercase tracking-widest" style={{ ...mono, color: 'var(--color-text-muted)' }}>
+                Transcrição
+              </span>
+              {chunks.length > 0 && (
+                <span className="text-[10px]" style={{ ...mono, color: 'var(--color-text-dim)' }}>
+                  {chunks.length} seg
+                </span>
+              )}
+            </div>
+            <LangPills
+              options={['pt', 'en', 'original'] as const}
+              value={transcriptLang}
+              labels={LANG_LABELS}
+              onChange={setTranscriptLang}
+            />
+          </div>
+
+          {/* Chunk list — scrollable */}
+          <div
+            ref={chunkScrollRef}
+            className="flex-1 overflow-y-auto"
+            onScroll={() => {
+              if (programmaticScrollRef.current) return;
+              userScrolledRef.current = true;
+              if (scrollCooldownRef.current) clearTimeout(scrollCooldownRef.current);
+              scrollCooldownRef.current = setTimeout(() => { userScrolledRef.current = false; }, 3000);
+            }}
+          >
+            {chunks.length > 0 ? (
+              <ul>
+                {chunks.map((c, i) => (
+                  <ChunkItem
+                    key={c.id}
+                    chunk={c}
+                    index={i}
+                    isActive={i === activeChunkIdx}
+                    canSeek={canPlay}
+                    onSeek={() => seekTo(c.start_ms)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <div className="flex items-center justify-center h-32">
+                <p className="text-sm" style={{ color: 'var(--color-text-dim)' }}>
+                  {canPlay ? 'Sem chunks.' : 'Disponível após processamento.'}
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Full transcript accordion */}
+          <div style={{ borderTop: '1px solid var(--color-border)' }}>
+            <button
+              onClick={() => setTranscriptOpen((o) => !o)}
+              className="flex w-full items-center justify-between px-4 py-2.5 text-xs transition-colors"
+              style={{
+                ...mono,
+                color: transcriptOpen ? 'var(--color-text)' : 'var(--color-text-muted)',
+                background: transcriptOpen ? 'var(--color-surface-hi)' : 'transparent',
+              }}
+              onMouseEnter={e => (e.currentTarget.style.background = 'var(--color-surface-hi)')}
+              onMouseLeave={e => { if (!transcriptOpen) e.currentTarget.style.background = 'transparent'; }}
+            >
+              <span className="uppercase tracking-widest text-[10px]">Texto completo</span>
+              {transcriptOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+            </button>
+            {transcriptOpen && (
+              <div
+                className="max-h-56 overflow-y-auto px-4 py-3"
+                style={{ borderTop: '1px solid var(--color-border-subtle)' }}
+              >
+                <p className="text-xs leading-relaxed whitespace-pre-wrap" style={{ color: 'var(--color-text-muted)' }}>
+                  {pickTranscript(data, transcriptLang) || '—'}
+                </p>
+              </div>
             )}
           </div>
         </div>
-        {cancelError && (
-          <p className="mt-2 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-700">
-            Não consegui parar: {cancelError}
-          </p>
-        )}
-      </header>
-
-      {canPlay && (
-        <section className="overflow-hidden rounded-lg border border-slate-200 bg-black">
-          <video
-            ref={videoRef}
-            src={api.streamUrl(id)}
-            controls
-            preload="metadata"
-            className="h-auto max-h-[70vh] w-full"
-          />
-        </section>
-      )}
-
-      {data.status === 'failed' && (
-        <section className="rounded-lg border border-rose-200 bg-rose-50 p-5">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
-            <div className="min-w-0 flex-1">
-              <h2 className="text-sm font-semibold text-rose-900">
-                Processamento falhou
-              </h2>
-              {data.error && (
-                <p className="mt-1 break-words text-sm text-rose-800">{data.error}</p>
-              )}
-              <p className="mt-2 text-xs text-rose-700">
-                O pipeline é idempotente — stages já concluídas são puladas e só o
-                que faltou roda de novo.
-              </p>
-              {retryError && (
-                <p className="mt-2 text-sm text-rose-900">
-                  Erro ao re-enfileirar: {retryError}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={handleRetry}
-              disabled={retrying}
-              className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <RotateCw
-                className={['h-4 w-4', retrying ? 'animate-spin' : ''].join(' ')}
-              />
-              {retrying ? 'Re-enfileirando…' : 'Tentar de novo'}
-            </button>
-          </div>
-        </section>
-      )}
-
-      {(data.summary.pt_br || data.summary.en_us || structured) && (
-        <section className="rounded-lg border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-              Resumo
-            </h2>
-            <LangToggle value={summaryLang} onChange={setSummaryLang} />
-          </div>
-          {summaryText ? (
-            <p className="mt-3 text-slate-800">{summaryText}</p>
-          ) : (
-            <p className="mt-3 text-sm text-slate-400">—</p>
-          )}
-        </section>
-      )}
-
-      <StructuredSummarySection structured={structured} lang={summaryLang} />
-
-      <section className="rounded-lg border border-slate-200 bg-white">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
-          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-            Transcrição
-          </h2>
-          <div className="flex gap-1">
-            {(['pt', 'en', 'original'] as const).map((l) => (
-              <button
-                key={l}
-                onClick={() => setTranscriptLang(l)}
-                className={[
-                  'rounded-md px-2.5 py-1 text-xs font-medium',
-                  transcriptLang === l
-                    ? 'bg-indigo-100 text-indigo-700'
-                    : 'text-slate-600 hover:bg-slate-100',
-                ].join(' ')}
-              >
-                {TRANSCRIPT_LANG_LABEL[l]}
-              </button>
-            ))}
-          </div>
-        </div>
-        <pre className="max-h-80 overflow-auto px-5 py-4 text-sm leading-relaxed whitespace-pre-wrap">
-          {pickTranscript(data, transcriptLang) || '—'}
-        </pre>
-      </section>
-
-      <section className="rounded-lg border border-slate-200 bg-white">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
-          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-            Chunks ({chunksForLang.length})
-          </h2>
-          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-mono uppercase text-slate-600">
-            {chunkLang}
-          </span>
-        </div>
-        {chunksForLang.length > 0 ? (
-          <ul className="max-h-[480px] divide-y divide-slate-100 overflow-y-auto">
-            {chunksForLang.map((c) => {
-              const isActive = activeChunkId === c.id;
-              return (
-                <ChunkRow
-                  key={c.id}
-                  chunk={c}
-                  isActive={isActive}
-                  canSeek={canPlay}
-                  onSeek={() => seekTo(c.start_ms)}
-                />
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="px-5 py-4 text-sm text-slate-500">Sem chunks ainda.</p>
-        )}
-      </section>
+      </div>
     </div>
   );
 }
 
-function ChunkRow({
+// ─── Chunk item ───────────────────────────────────────────────
+function ChunkItem({
   chunk,
+  index,
   isActive,
   canSeek,
   onSeek,
 }: {
   chunk: VideoFull['chunks'][number];
+  index: number;
   isActive: boolean;
   canSeek: boolean;
   onSeek: () => void;
 }) {
-  const liRef = useRef<HTMLLIElement>(null);
-
-  // Quando vira ativo, traz pra viewport. `nearest` não rola se já tá visível.
-  useEffect(() => {
-    if (!isActive) return;
-    liRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, [isActive]);
-
-  const base = 'group w-full px-5 py-3 text-left transition-colors';
-  const bg = isActive ? 'bg-indigo-50' : 'hover:bg-slate-50';
-
   return (
-    <li ref={liRef} className={isActive ? 'bg-indigo-50' : ''}>
+    <li
+      data-idx={index}
+      style={{
+        borderTop: index > 0 ? '1px solid var(--color-border-subtle)' : 'none',
+        borderLeft: `2px solid ${isActive ? 'var(--color-amber)' : 'transparent'}`,
+        background: isActive ? 'var(--color-amber-muted)' : 'transparent',
+        transition: 'background 0.12s ease, border-color 0.12s ease',
+      }}
+    >
       <button
         type="button"
         onClick={onSeek}
         disabled={!canSeek}
-        className={[base, bg, 'disabled:cursor-default disabled:hover:bg-transparent'].join(' ')}
-        title={canSeek ? 'Pular pra este trecho no vídeo' : undefined}
+        className="flex w-full gap-3 px-4 py-2.5 text-left disabled:cursor-default"
+        onMouseEnter={e => { if (!isActive) (e.currentTarget.parentElement as HTMLElement).style.background = 'var(--color-surface-hi)'; }}
+        onMouseLeave={e => { if (!isActive) (e.currentTarget.parentElement as HTMLElement).style.background = 'transparent'; }}
       >
-        <div className="flex items-center gap-2 text-xs text-slate-500">
-          <span
-            className={[
-              'font-mono',
-              isActive ? 'font-semibold text-indigo-700' : 'group-hover:text-indigo-700',
-            ].join(' ')}
+        {/* Timestamp */}
+        <div className="w-24 shrink-0 pt-px space-y-0.5">
+          <p
+            className="text-[10px] leading-none"
+            style={{
+              ...mono,
+              color: isActive ? 'var(--color-amber)' : 'var(--color-text-muted)',
+            }}
           >
             {formatTimestamp(chunk.start_ms)}
-          </span>
-          <span>→</span>
-          <span className="font-mono">{formatTimestamp(chunk.end_ms)}</span>
-          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase">
-            {chunk.language}
-          </span>
+          </p>
+          <p className="text-[10px] leading-none" style={{ ...mono, color: 'var(--color-text-dim)' }}>
+            {formatTimestamp(chunk.end_ms)}
+          </p>
         </div>
-        <p className="mt-1 text-sm text-slate-800">{chunk.text}</p>
+        {/* Text */}
+        <p
+          className="flex-1 text-[13px] leading-relaxed"
+          style={{ color: isActive ? 'var(--color-text)' : 'var(--color-text-muted)' }}
+        >
+          {chunk.text}
+        </p>
       </button>
     </li>
   );
 }
 
-function LangToggle({
-  value,
-  onChange,
-}: {
-  value: SummaryLang;
-  onChange: (v: SummaryLang) => void;
-}) {
+// ─── Structured grid ──────────────────────────────────────────
+function StructuredGrid({ structured, lang }: { structured: StructuredSummary; lang: SummaryLang }) {
+  const { topics, key_insights, decisions, action_items } = structured;
+  const l = lang === 'pt'
+    ? { topics: 'Tópicos', insights: 'Insights', decisions: 'Decisões', actions: 'Ações' }
+    : { topics: 'Topics', insights: 'Insights', decisions: 'Decisions', actions: 'Actions' };
+
+  const cards = [
+    { label: l.topics, items: topics, Icon: Tag },
+    { label: l.insights, items: key_insights, Icon: Lightbulb },
+    { label: l.decisions, items: decisions, Icon: CheckCircle2 },
+    { label: l.actions, items: action_items, Icon: ListTodo },
+  ];
+
   return (
-    <div className="flex gap-1">
-      {(['pt', 'en'] as const).map((l) => (
-        <button
-          key={l}
-          onClick={() => onChange(l)}
-          className={[
-            'rounded-md px-2.5 py-1 text-xs font-medium',
-            value === l
-              ? 'bg-indigo-100 text-indigo-700'
-              : 'text-slate-600 hover:bg-slate-100',
-          ].join(' ')}
-        >
-          {l === 'pt' ? 'Português' : 'English'}
-        </button>
+    <div className="grid grid-cols-2 gap-2">
+      {cards.map(({ label, items, Icon }) => (
+        <div key={label} className="rounded-lg p-3.5" style={surfaceCard}>
+          <div className="mb-2.5 flex items-center gap-1.5">
+            <Icon className="h-3 w-3 shrink-0" style={{ color: 'var(--color-amber)' }} />
+            <span className="text-[10px] uppercase tracking-widest" style={{ ...mono, color: 'var(--color-text-muted)' }}>
+              {label}
+            </span>
+          </div>
+          {items.length > 0 ? (
+            <ul className="space-y-1">
+              {items.map((item, i) => (
+                <li key={i} className="flex gap-1.5">
+                  <span className="shrink-0 mt-px text-[10px]" style={{ ...mono, color: 'var(--color-amber)' }}>—</span>
+                  <span className="text-xs leading-relaxed" style={{ color: 'var(--color-text-muted)' }}>{item}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-xs" style={{ color: 'var(--color-text-dim)' }}>—</p>
+          )}
+        </div>
       ))}
     </div>
   );
 }
 
+// ─── Helpers ──────────────────────────────────────────────────
 function pickTranscript(v: VideoFull, lang: ChunkLanguage): string {
   switch (lang) {
-    case 'pt':
-      return v.transcripts.pt_br;
-    case 'en':
-      return v.transcripts.en_us;
-    case 'original':
-      return v.transcripts.original;
+    case 'pt': return v.transcripts.pt_br;
+    case 'en': return v.transcripts.en_us;
+    case 'original': return v.transcripts.original;
   }
-}
-
-function pickSummary(v: VideoFull, lang: SummaryLang): string {
-  return (lang === 'pt' ? v.summary.pt_br : v.summary.en_us) ?? '';
-}
-
-function pickStructured(v: VideoFull, lang: SummaryLang): StructuredSummary | null {
-  return lang === 'pt' ? v.structured_summary.pt_br : v.structured_summary.en_us;
-}
-
-function StructuredSummarySection({
-  structured,
-  lang,
-}: {
-  structured: StructuredSummary | null;
-  lang: SummaryLang;
-}) {
-  if (!structured) return null;
-
-  const { topics, key_insights, decisions, action_items } = structured;
-
-  const labels =
-    lang === 'pt'
-      ? { topics: 'Tópicos', insights: 'Insights', decisions: 'Decisões', actions: 'Ações' }
-      : { topics: 'Topics', insights: 'Insights', decisions: 'Decisions', actions: 'Actions' };
-
-  const cards = [
-    { label: labels.topics, items: topics, icon: Tag },
-    { label: labels.insights, items: key_insights, icon: Lightbulb },
-    { label: labels.decisions, items: decisions, icon: CheckCircle2 },
-    { label: labels.actions, items: action_items, icon: ListTodo },
-  ] as const;
-
-  return (
-    <section className="grid gap-4 sm:grid-cols-2">
-      {cards.map(({ label, items, icon: Icon }) => (
-        <div key={label} className="rounded-lg border border-slate-200 bg-white p-5">
-          <div className="flex items-center gap-2">
-            <Icon className="h-4 w-4 text-indigo-600" />
-            <h3 className="text-sm font-semibold text-slate-900">{label}</h3>
-          </div>
-          {items.length > 0 ? (
-            <ul className="mt-3 list-inside list-disc space-y-1 text-sm text-slate-700">
-              {items.map((item, i) => (
-                <li key={i}>{item}</li>
-              ))}
-            </ul>
-          ) : (
-            <p className="mt-3 text-sm text-slate-400">—</p>
-          )}
-        </div>
-      ))}
-    </section>
-  );
 }

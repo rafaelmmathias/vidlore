@@ -14,6 +14,9 @@ const rawEnvSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3001),
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
 
+  // Pipeline
+  PIPELINE_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
+
   // Storage
   STORAGE_DIR: z.string().default('./storage'),
   VIDEOS_DIR: z.string().default('./storage/videos'),
